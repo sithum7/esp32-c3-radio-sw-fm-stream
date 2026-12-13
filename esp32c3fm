@@ -1,0 +1,199 @@
+#include "Arduino.h"
+#include "WiFi.h"
+#include "Audio.h"
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define I2S_DOUT      4     // PDM Audio Output -> 1k Resistor -> PAM8403 (L & R)
+#define OLED_SDA      20    // SSD1306 SDA
+#define OLED_SCL      21    // SSD1306 SCL
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+#define TCP_PORT      2323  // Wi-Fi Serial App Port
+
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+const char* stationNames[] = {
+  // --- Sri Lanka ---
+  "1. Sirasa FM",
+  "2. Yes FM",
+  "3. Shakthi FM",
+  "4. SLBC Swadeshiya",
+  "5. SLBC City FM",
+  "6. Radio Sri Lanka",
+  "7. SLBC Thendral",
+  // --- Shortwave ---
+  "8. Radio Reloj (SW)",
+  "9. BBC World (SW)",
+  "10. WRMI (SW)",
+  "11. Romania Int (SW)",
+  // --- Music / Sindu ---
+  "12. Groove Salad",
+  "13. SomaFM Lush",
+  "14. Classic Hits",
+  "15. 181.FM Top 40"
+};
+
+const char* stationUrls[] = {
+  // --- Sri Lanka ---
+  "http://live.trusl.com:1170/;",
+  "http://live.trusl.com:1150/;",
+  "http://live.trusl.com:1160/;",
+  "http://220.247.227.6:8000/Snsstream",
+  "http://220.247.227.20:8000/citystream",
+  "http://220.247.227.20:8000/RSLstream",
+  "http://220.247.227.20:8000/Tstream",
+  // --- Shortwave ---
+  "https://icecast.teveo.cu/b3jbfThq",
+  "http://stream.live.vc.bbcmedia.co.uk/bbc_world_service",
+  "http://vip2.fastcast4u.com:5190/stream",
+  "http://stream2.srr.ro:8052/;",
+  // --- Music / Sindu ---
+  "http://ice1.somafm.com/groovesalad-128-mp3",
+  "http://ice1.somafm.com/lush-128-mp3",
+  "http://listen.181fm.com/181-greatoldies_128k.mp3",
+  "http://listen.181fm.com/181-power_128k.mp3"
+};
+
+const int stationCount = sizeof(stationUrls) / sizeof(stationUrls[0]);
+int currentStation = 0;
+int currentVol = 14;
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Audio audio;
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient remoteClient;
+
+void updateOLED(const char* line1, const char* line2) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.print("IP: ");
+  display.println(WiFi.localIP());
+  display.drawLine(0, 11, 127, 11, SSD1306_WHITE);
+
+  display.setCursor(0, 18);
+  display.println(line1);
+
+  display.setCursor(0, 36);
+  display.print("Vol: ");
+  display.print(currentVol);
+  display.print("  Ch: ");
+  display.print(currentStation + 1);
+  display.print("/");
+  display.println(stationCount);
+
+  display.setCursor(0, 52);
+  display.println(line2);
+  display.display();
+}
+
+void sendAppMsg(const String& msg) {
+  Serial.println(msg);
+  if (remoteClient && remoteClient.connected()) {
+    remoteClient.println(msg);
+  }
+}
+
+void sendStationList() {
+  sendAppMsg("=== ALL STATIONS ===");
+  for (int i = 0; i < stationCount; i++) {
+    sendAppMsg(stationNames[i]);
+  }
+  sendAppMsg("Send 1-" + String(stationCount) + ", n, p, +, -");
+}
+
+void playStation(int index) {
+  currentStation = (index + stationCount) % stationCount;
+  updateOLED(stationNames[currentStation], "Connecting...");
+  sendAppMsg("Playing: " + String(stationNames[currentStation]));
+  audio.connecttohost(stationUrls[currentStation]);
+}
+
+void processInput(String cmd) {
+  cmd.trim();
+  cmd.toLowerCase();
+  if (cmd.length() == 0) return;
+
+  if (cmd == "n") {
+    playStation(currentStation + 1);
+  } else if (cmd == "p") {
+    playStation(currentStation - 1);
+  } else if (cmd == "+") {
+    if (currentVol < 21) currentVol++;
+    audio.setVolume(currentVol);
+    updateOLED(stationNames[currentStation], "Vol Up");
+    sendAppMsg("Volume: " + String(currentVol));
+  } else if (cmd == "-") {
+    if (currentVol > 0) currentVol--;
+    audio.setVolume(currentVol);
+    updateOLED(stationNames[currentStation], "Vol Down");
+    sendAppMsg("Volume: " + String(currentVol));
+  } else if (cmd == "l") {
+    sendStationList();
+  } else {
+    int num = cmd.toInt();
+    if (num >= 1 && num <= stationCount) {
+      playStation(num - 1);
+    } else {
+      sendAppMsg("Commands: l (list), n, p, +, -, or 1-" + String(stationCount));
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(OLED_SDA, OLED_SCL);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("SSD1306 not found");
+  }
+  updateOLED("WiFi Connecting...", "");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWiFi Connected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  tcpServer.begin();
+  tcpServer.setNoDelay(true);
+
+  audio.setPinout(-1, -1, I2S_DOUT, true);
+  audio.setVolume(currentVol);
+  playStation(0);
+}
+
+void loop() {
+  audio.loop();
+
+  if (tcpServer.hasClient()) {
+    if (!remoteClient || !remoteClient.connected()) {
+      if (remoteClient) remoteClient.stop();
+      remoteClient = tcpServer.available();
+      sendAppMsg("Connected! Send 'l' for all stations.");
+    } else {
+      WiFiClient extraClient = tcpServer.available();
+      extraClient.stop();
+    }
+  }
+
+  if (remoteClient && remoteClient.connected() && remoteClient.available()) {
+    String incoming = remoteClient.readStringUntil('\n');
+    processInput(incoming);
+  }
+
+  if (Serial.available()) {
+    String serialCmd = Serial.readStringUntil('\n');
+    processInput(serialCmd);
+  }
+}
